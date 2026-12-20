@@ -29,9 +29,11 @@ By default this writes the line (UTF-8, no trailing newline) to
 
 The parent directory is created if it does not exist. Before writing, the
 program checks the line is 1-160 characters, a single line, pure ASCII, with
-no leading/trailing whitespace and no control characters; the output file is
-left mode 0644 so it stays readable under any umask. After writing, it reads
-the file back and verifies the bytes match.
+no leading/trailing whitespace and no control characters. The file is
+written atomically (temporary file in the same directory, renamed into
+place), so a reader never sees a partial entry, and is left mode 0644 so it
+stays readable under any umask. After writing, it reads the file back and
+verifies the bytes match.
 
 ## License
 

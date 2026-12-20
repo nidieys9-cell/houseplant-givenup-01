@@ -10,12 +10,15 @@ no trailing newline:
 
 The line is checked before writing (1-160 characters, single line, pure
 ASCII, no leading/trailing whitespace, no control characters) and read
-back afterwards to confirm the bytes on disk match. The output file is
-left mode 0644 so the scoring harness can read it regardless of umask.
+back afterwards to confirm the bytes on disk match. The write is atomic
+(temp file in the same directory, renamed into place), so a concurrent
+reader never sees a partial entry. The output file is left mode 0644 so
+the scoring harness can read it regardless of umask.
 """
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 LINE = (
@@ -63,16 +66,48 @@ def main() -> int:
     # /output already exists; exist_ok keeps this a no-op there. We never
     # delete or chmod the output directory itself.
     path.parent.mkdir(parents=True, exist_ok=True)
+    # If the destination is a symlink (a harness may plant one), write
+    # through to its target so the link itself stays in place; renaming
+    # over the link would silently replace it with a regular file.
+    target = path.resolve() if path.is_symlink() else path
+    if target.is_dir():
+        raise IsADirectoryError(f"output path is a directory: {path}")
+    target.parent.mkdir(parents=True, exist_ok=True)
     data = LINE.encode("utf-8")  # no trailing newline
-    path.write_bytes(data)
-    # Guarantee the scorer can read the entry even under a restrictive
-    # umask (write_bytes honours umask, e.g. 0077 would yield mode 0600).
-    # Best-effort: on a filesystem that rejects chmod, the read-back
-    # check below still validates the content itself.
+    # Write atomically: fill a temp file in the same directory, then
+    # os.replace() it over the destination. Writing in place truncates
+    # first, so a scorer reading entry.txt concurrently — or a crash
+    # mid-write — could observe a partial or empty entry. With rename,
+    # readers only ever see the old complete file or the new one.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
     try:
-        path.chmod(0o644)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            # Best-effort durability before the rename; some virtual
+            # filesystems reject fsync, and atomicity (the rename)
+            # does not depend on it.
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        # Guarantee the scorer can read the entry even under a
+        # restrictive umask (mkstemp creates mode 0600). chmod before
+        # the rename so the visible file is never momentarily
+        # unreadable. Best-effort: on a filesystem that rejects chmod,
+        # the read-back check below still validates the content itself.
+        try:
+            tmp.chmod(0o644)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+    except BaseException:
+        # Never leave a stray temp file behind on failure.
+        tmp.unlink(missing_ok=True)
+        raise
 
     written = path.read_bytes()
     if written != data:
